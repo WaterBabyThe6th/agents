@@ -385,16 +385,28 @@ pub fn has_agy_credentials(options: &CredentialExtractionOptions) -> bool {
     }
 
     let home_dir = options.home_dir.clone().unwrap_or_else(default_home_dir);
+    let agy_cli_dir = home_dir.join(".gemini").join("antigravity-cli");
     let mut candidate_paths = vec![
         home_dir
             .join(".config")
             .join("antigravity")
             .join("credential-user-scope"),
-        home_dir
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token"),
+        agy_cli_dir.join("antigravity-oauth-token"),
+        agy_cli_dir.join("antigravity-oauth-token-unified"),
+        agy_cli_dir.join("antigravity-oauth-token-unified-session"),
+        agy_cli_dir.join("jetski-standalone-oauth-token"),
     ];
+
+    if let Ok(entries) = fs::read_dir(&agy_cli_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("antigravity-oauth-token") {
+                    candidate_paths.push(path);
+                }
+            }
+        }
+    }
 
     if options.home_dir.is_none() {
         if let Some(xdg_config_home) = std::env::var_os("XDG_CONFIG_HOME")
