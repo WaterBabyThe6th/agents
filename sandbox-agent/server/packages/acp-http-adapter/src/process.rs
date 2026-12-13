@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::registry::LaunchSpec;
@@ -58,7 +58,9 @@ struct StreamMessage {
 #[derive(Debug)]
 pub struct AdapterRuntime {
     stdin: Arc<Mutex<ChildStdin>>,
-    child: Arc<Mutex<Child>>,
+    exit_status: Arc<Mutex<Option<Option<i32>>>>,
+    shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    exited_notify: Arc<Notify>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     sender: broadcast::Sender<StreamMessage>,
     ring: Arc<Mutex<VecDeque<StreamMessage>>>,
@@ -116,9 +118,12 @@ impl AdapterRuntime {
         let stderr = child.stderr.take().ok_or(AdapterError::MissingStderr)?;
 
         let (sender, _rx) = broadcast::channel(512);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let runtime = Self {
             stdin: Arc::new(Mutex::new(stdin)),
-            child: Arc::new(Mutex::new(child)),
+            exit_status: Arc::new(Mutex::new(None)),
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            exited_notify: Arc::new(Notify::new()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             sender,
             ring: Arc::new(Mutex::new(VecDeque::with_capacity(RING_BUFFER_SIZE))),
@@ -132,7 +137,7 @@ impl AdapterRuntime {
 
         runtime.spawn_stdout_loop(stdout);
         runtime.spawn_stderr_loop(stderr);
-        runtime.spawn_exit_watcher();
+        runtime.spawn_exit_watcher(child, shutdown_rx);
 
         Ok(runtime)
     }
@@ -185,7 +190,12 @@ impl AdapterRuntime {
             );
 
             let wait_start = Instant::now();
-            match tokio::time::timeout(self.request_timeout, rx).await {
+            let outcome = if method == "session/prompt" {
+                Ok(rx.await)
+            } else {
+                tokio::time::timeout(self.request_timeout, rx).await
+            };
+            match outcome {
                 Ok(Ok(response)) => {
                     let wait_ms = wait_start.elapsed().as_millis() as u64;
                     tracing::info!(
@@ -332,16 +342,14 @@ impl AdapterRuntime {
         );
 
         self.pending.lock().await.clear();
-        let mut child = self.child.lock().await;
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-            }
+        let notified = self.exited_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(tx) = self.shutdown_tx.lock().await.take() {
+            let _ = tx.send(());
+        }
+        if self.exit_status.lock().await.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
         }
     }
 
@@ -504,8 +512,9 @@ impl AdapterRuntime {
         });
     }
 
-    fn spawn_exit_watcher(&self) {
-        let child = self.child.clone();
+    fn spawn_exit_watcher(&self, mut child: Child, mut shutdown_rx: oneshot::Receiver<()>) {
+        let exit_status = self.exit_status.clone();
+        let exited_notify = self.exited_notify.clone();
         let sender = self.sender.clone();
         let ring = self.ring.clone();
         let sequence = self.sequence.clone();
@@ -513,13 +522,22 @@ impl AdapterRuntime {
         let pending = self.pending.clone();
 
         tokio::spawn(async move {
-            let status = {
-                let mut guard = child.lock().await;
-                guard.wait().await.ok()
+            let status = tokio::select! {
+                res = child.wait() => res.ok(),
+                _ = &mut shutdown_rx => {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                }
             };
 
+            *exit_status.lock().await = Some(status.and_then(|s| s.code()));
             let age_ms = spawned_at.elapsed().as_millis() as u64;
-            let pending_count = pending.lock().await.len();
+            let pending_count = {
+                let mut guard = pending.lock().await;
+                let count = guard.len();
+                guard.clear();
+                count
+            };
 
             if let Some(status) = status {
                 tracing::warn!(
@@ -561,6 +579,8 @@ impl AdapterRuntime {
                     "agent process: failed to get exit status"
                 );
             }
+
+            exited_notify.notify_waiters();
         });
     }
 
@@ -598,17 +618,12 @@ impl AdapterRuntime {
     }
 
     async fn try_process_exit_info(&self) -> Option<(Option<i32>, Option<String>)> {
-        let mut child = self.child.lock().await;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let exit_code = status.code();
-                drop(child);
-                let stderr = self.stderr_tail_summary().await;
-                Some((exit_code, stderr))
-            }
-            Ok(None) => None,
-            Err(_) => None,
+        let exit_code = *self.exit_status.lock().await;
+        if let Some(code) = exit_code {
+            let stderr = self.stderr_tail_summary().await;
+            return Some((code, stderr));
         }
+        None
     }
 
     pub async fn stderr_tail_summary(&self) -> Option<String> {
@@ -622,4 +637,56 @@ impl AdapterRuntime {
 
 fn id_key(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn shell_launch(script: &str) -> LaunchSpec {
+        LaunchSpec {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_string(), script.to_string()],
+            env: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_and_shutdown_do_not_deadlock() {
+        let rt = AdapterRuntime::start(shell_launch("sleep 30"), Duration::from_millis(80))
+            .await
+            .expect("spawn");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            rt.post(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})),
+        )
+        .await
+        .expect("timeout handler must not deadlock")
+        .expect_err("expected timeout");
+        assert!(matches!(err, AdapterError::Timeout));
+        tokio::time::timeout(Duration::from_secs(2), rt.shutdown())
+            .await
+            .expect("shutdown must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn session_prompt_waits_past_short_request_timeout() {
+        let script = r#"read line; sleep 0.25; printf '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}\n'"#;
+        let rt = AdapterRuntime::start(shell_launch(script), Duration::from_millis(80))
+            .await
+            .expect("spawn");
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            rt.post(json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {}})),
+        )
+        .await
+        .expect("prompt should finish")
+        .expect("prompt should not time out");
+        match out {
+            PostOutcome::Response(v) => assert_eq!(v["result"]["stopReason"], "end_turn"),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        rt.shutdown().await;
+    }
 }
