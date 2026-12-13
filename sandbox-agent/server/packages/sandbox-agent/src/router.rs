@@ -6,9 +6,9 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::KeepAlive;
@@ -264,7 +264,12 @@ pub fn build_router_with_state(shared: Arc<AppState>) -> (Router, Arc<AppState>)
         .route("/agents/:agent", get(get_v1_agent))
         .route("/agents/:agent/install", post(post_v1_agent_install))
         .route("/fs/entries", get(get_v1_fs_entries))
-        .route("/fs/file", get(get_v1_fs_file).put(put_v1_fs_file))
+        .route(
+            "/fs/file",
+            get(get_v1_fs_file)
+                .put(put_v1_fs_file)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route("/fs/entry", delete(delete_v1_fs_entry))
         .route("/fs/mkdir", post(post_v1_fs_mkdir))
         .route("/fs/move", post(post_v1_fs_move))
@@ -1952,6 +1957,19 @@ async fn get_v1_fs_entries(
     Ok(Json(entries))
 }
 
+const DEFAULT_MAX_FS_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn max_fs_file_bytes() -> Option<u64> {
+    match std::env::var("SANDBOX_AGENT_MAX_FILE_BYTES") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => Some(DEFAULT_MAX_FS_FILE_BYTES),
+        },
+        Err(_) => Some(DEFAULT_MAX_FS_FILE_BYTES),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/v1/fs/file",
@@ -1964,18 +1982,47 @@ async fn get_v1_fs_entries(
     )
 )]
 async fn get_v1_fs_file(Query(query): Query<FsPathQuery>) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+
     let target = resolve_fs_path(&query.path)?;
-    let metadata = fs::metadata(&target).map_err(|err| map_fs_error(&target, err))?;
+    let metadata = tokio::fs::metadata(&target)
+        .await
+        .map_err(|err| map_fs_error(&target, err))?;
     if !metadata.is_file() {
         return Err(SandboxError::InvalidRequest {
             message: format!("path is not a file: {}", target.display()),
         }
         .into());
     }
-    let bytes = fs::read(&target).map_err(|err| map_fs_error(&target, err))?;
+    if let Some(limit) = max_fs_file_bytes() {
+        if metadata.len() > limit {
+            return Err(SandboxError::InvalidRequest {
+                message: format!("file exceeds max size of {limit} bytes"),
+            }
+            .into());
+        }
+    }
+    let file = tokio::fs::File::open(&target)
+        .await
+        .map_err(|err| map_fs_error(&target, err))?;
+    let body_stream = stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), f))
+            }
+            Err(err) => Some((Err(err), f)),
+        }
+    });
+    let len_str = metadata.len().to_string();
     Ok((
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        Bytes::from(bytes),
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, len_str),
+        ],
+        Body::from_stream(body_stream),
     )
         .into_response())
 }
@@ -1994,16 +2041,57 @@ async fn get_v1_fs_file(Query(query): Query<FsPathQuery>) -> Result<Response, Ap
 )]
 async fn put_v1_fs_file(
     Query(query): Query<FsPathQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<FsWriteResponse>, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
     let target = resolve_fs_path(&query.path)?;
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|err| map_fs_error(parent, err))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|err| map_fs_error(parent, err))?;
     }
-    fs::write(&target, &body).map_err(|err| map_fs_error(&target, err))?;
+    let limit = max_fs_file_bytes();
+    let mut file = tokio::fs::File::create(&target)
+        .await
+        .map_err(|err| map_fs_error(&target, err))?;
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(SandboxError::InvalidRequest {
+                    message: format!("failed to read upload stream: {err}"),
+                }
+                .into());
+            }
+        };
+        written = written.saturating_add(bytes.len() as u64);
+        if let Some(max) = limit {
+            if written > max {
+                drop(file);
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(SandboxError::InvalidRequest {
+                    message: format!("file exceeds max size of {max} bytes"),
+                }
+                .into());
+            }
+        }
+        if let Err(err) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err(map_fs_error(&target, err).into());
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|err| map_fs_error(&target, err))?;
     Ok(Json(FsWriteResponse {
         path: target.to_string_lossy().to_string(),
-        bytes_written: body.len() as u64,
+        bytes_written: written,
     }))
 }
 
