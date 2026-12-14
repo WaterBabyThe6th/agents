@@ -1,18 +1,29 @@
-# Agents
+# Aqua Agents Runtime
 
-Agent infrastructure from [Rivet](https://rivet.dev). Join us on [Discord](https://rivet.dev/discord).
+Aqua 生态通用执行底座，提供独立的 `sandbox-agent` 服务端、`runtime-client` Rust SDK 以及标准 `aqua-runtime` 容器镜像。
 
-## Projects
+## 目录结构
 
-| Project | Directory | Docs |
-| --- | --- | --- |
-| **Rivet Agents**: run agents such as [Pi](https://github.com/earendil-works/pi) as durable Rivet Actors (`@rivet-dev/pi`, `@rivet-dev/sandbox-adapter`) | [`packages/`](./packages/), docs in [`docs/`](./docs/) | [rivet.dev/agents/docs](https://rivet.dev/agents/docs) |
-| **Sandbox Agent**: run coding agents in sandboxes and control them over HTTP | [`sandbox-agent/`](./sandbox-agent/) | [sandboxagent.dev](https://sandboxagent.dev/docs) |
+- `sandbox-agent/`：`sandbox-agent` 服务端 Rust 工作区（端口 `2468`）
+- `runtime-client/`：面向下游应用的独立 Rust 客户端 crate（零业务耦合）
+- `runtime/`：通用容器镜像（`runtime/Dockerfile`）与 `/etc/aqua-runtime/entrypoint.d/*.sh` 启动扩展点
 
-## Releases
+## 本地构建与校验
 
-Everything in this repository ships on one version line. `just release` runs the release script in [`scripts/release/`](./scripts/release/), which bumps every package, publishes crates and npm packages, uploads binaries, and tags `v<version>`.
+```bash
+./scripts/ci.sh
+```
 
-## License
+## 构建通用 Runtime 镜像
 
-[Apache 2.0](./LICENSE)
+```bash
+docker build -f runtime/Dockerfile -t aqua-runtime:local .
+```
+
+派生镜像只需 `FROM ghcr.io/waterbabythe6th/aqua-runtime:<tag>`，并将初始化脚本放入 `/etc/aqua-runtime/entrypoint.d/`（按文件名顺序在 `sandbox-agent server` 启动前自动执行），无需覆写 `ENTRYPOINT`。
+
+## 发布通道
+
+- 推送到 `dev`：发布 `ghcr.io/waterbabythe6th/aqua-runtime:preview`
+- 推送到 `main`：发布 `ghcr.io/waterbabythe6th/aqua-runtime:stable` 与 `:latest`
+- 推送 `vX.Y.Z` / `vX.Y.Z-preview.N` tag：同步发布对应语义化版本镜像

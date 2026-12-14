@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache runtime-client Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime-client
+          key: runtime-client
+
+      - name: Cache sandbox-agent Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sandbox-agent
+          key: sandbox-agent
+
+      - name: Run full CI pipeline
+        run: ./scripts/ci.sh

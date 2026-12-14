@@ -1,0 +1,114 @@
+name: Publish Aqua Runtime Image
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "sandbox-agent/**"
+      - "runtime/**"
+      - ".github/workflows/release.yml"
+      - "scripts/resolve-release-channel.mjs"
+    tags:
+      - "v*"
+      - "runtime-*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel to publish (preview or stable)"
+        required: false
+        default: "preview"
+        type: choice
+        options:
+          - preview
+          - stable
+      tag:
+        description: "Optional extra Docker tag (for manual GHCR publish)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: runtime-image-${{ github.ref }}-${{ github.event.inputs.channel || 'auto' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  resolve-channel:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+      publish_latest: ${{ steps.channel.outputs.publish_latest }}
+      publish_stable: ${{ steps.channel.outputs.publish_stable }}
+      publish_preview: ${{ steps.channel.outputs.publish_preview }}
+      publish_minor: ${{ steps.channel.outputs.publish_minor }}
+      tag: ${{ steps.channel.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release channel
+        id: channel
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          STABLE_BRANCH: main
+          PREVIEW_BRANCH: dev
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: node scripts/resolve-release-channel.mjs
+
+  build-and-push:
+    needs: [resolve-channel]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/aqua-runtime
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ needs.resolve-channel.outputs.publish_latest == 'true' }}
+            type=raw,value=stable,enable=${{ needs.resolve-channel.outputs.publish_stable == 'true' }}
+            type=raw,value=preview,enable=${{ needs.resolve-channel.outputs.publish_preview == 'true' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.resolve-channel.outputs.publish_minor == 'true' }}
+            type=ref,event=tag
+            type=raw,value=${{ needs.resolve-channel.outputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && needs.resolve-channel.outputs.tag != '' }}
+            type=sha,prefix=sha-
+          labels: |
+            com.aqua.channel=${{ needs.resolve-channel.outputs.channel }}
+
+      - name: Build and push aqua-runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./runtime/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,6 +1,5 @@
-node_modules/
-dist/
-*.tsbuildinfo
-.pack/
-.turbo/
+/target
+**/target
 .DS_Store
+.env
+.env.local
